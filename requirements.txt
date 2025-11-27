@@ -1,0 +1,7 @@
+streamlit
+ultralytics
+pillow
+fpdf
+opencv-python
+streamlit-webrtc
+av
