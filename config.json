@@ -1,0 +1,21 @@
+{
+  "model_path": "assets/best_sawit_ULTIMATE_STACK.pt",
+  "default_cctv_url": "http://192.168.1.XX:8080/video",
+  "roi": {
+    "x1_ratio": 0.2,
+    "y1_ratio": 0.1,
+    "x2_ratio": 0.8,
+    "y2_ratio": 0.9
+  },
+  "bad_labels": ["unripe", "underripe", "overripe"],
+  "detection_params_upload": {
+    "augment": true,
+    "conf": 0.25,
+    "iou": 0.5
+  },
+  "detection_params_cctv": {
+    "augment": false,
+    "conf": 0.4,
+    "iou": 0.5
+  }
+}

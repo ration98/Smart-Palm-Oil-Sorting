@@ -1,240 +1,214 @@
 import streamlit as st
-from ultralytics import YOLO
-from PIL import Image
+import cv2
 import tempfile
 import os
-from fpdf import FPDF
-from datetime import datetime
-import cv2
-import av  # Library audio-video
-from streamlit_webrtc import webrtc_streamer, WebRtcMode  # Library WebRTC
+import numpy as np
+from PIL import Image
+import json
+
+# --- IMPORT MODULES ---
+from modules.detector import load_yolo_model, draw_boxes, draw_interface_and_count
+from modules.reporter import create_pdf
+
+# --- CONFIG ---
+@st.cache_data
+def load_config(_dummy=None):
+    with open("config.json", "r") as f:
+        return json.load(f)
+
+config = load_config()
+model_path = config["model_path"]
+detection_params_upload = config["detection_params_upload"]
+detection_params_cctv = config["detection_params_cctv"]
+roi_config = config["roi"]
+bad_labels_config = config["bad_labels"]
+default_url = config["default_cctv_url"]
 
 # --- SETUP HALAMAN ---
-st.set_page_config(page_title="Sawit AI Pro (WebRTC)", page_icon="🌴", layout="wide")
+st.set_page_config(page_title="Sawit AI Pro", page_icon="🌴", layout="wide")
+
+# --- STATE MANAGEMENT (MEMORI) ---
+if "stats" not in st.session_state:
+    st.session_state["stats"] = {
+        "Mentah": 0,
+        "Mengkal": 0,
+        "Matang": 0,
+        "Kematengan": 0,
+        # "Busuk": 0  <-- DIHAPUS KARENA DATASET BARU GAK PUNYA
+    }
+if "pdf_bytes" not in st.session_state:
+    st.session_state["pdf_bytes"] = None
+if "processed" not in st.session_state:
+    st.session_state["processed"] = False
 
 
-# --- LOAD MODEL ---
-# Urang cache modelna supados teu beurat dimuat terus-terusan
+# --- LOAD MODEL BARU ---
 @st.cache_resource
-def load_model():
-    # Pastikeun nami file ieu leres! (97 atanapi 95, nu aya di folder)
-    return YOLO("best_sawit_ultimate_95.pt")
+def get_model():
+    # Pastikan file model baru lu udah di folder assets!
+    return load_yolo_model(model_path)
 
 
 try:
-    model = load_model()
+    model = get_model()
 except Exception as e:
-    st.error(f"⚠️ File model teu kapendak! Pastikeun namina leres.")
+    st.error(f"⚠️ Model error: {e}. Cek folder assets!")
     st.stop()
 
-
-# --- FUNGSI PDF (Sami sareng sateuacanna) ---
-def create_pdf(stats, total_images):
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_font("Arial", "B", 16)
-    pdf.cell(0, 10, txt="LAPORAN HASIL DETEKSI SAWIT", ln=True, align="C")
-    pdf.set_font("Arial", "I", 10)
-    pdf.cell(
-        0,
-        10,
-        txt=f"Tanggal Cetak: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        ln=True,
-        align="C",
-    )
-    pdf.line(10, 30, 200, 30)
-    pdf.ln(15)
-
-    pdf.set_font("Arial", "B", 12)
-    pdf.cell(0, 10, txt="A. RINGKASAN EKSEKUTIF", ln=True)
-    pdf.set_font("Arial", size=12)
-    pdf.cell(0, 10, txt=f"Jumlah Sampel: {total_images} Poto", ln=True)
-    pdf.ln(5)
-
-    pdf.set_font("Arial", "B", 12)
-    pdf.cell(0, 10, txt="B. RINCIAN KEMATANGAN", ln=True)
-    pdf.set_font("Arial", size=12)
-
-    kategori = ["Mentah", "Mengkal", "Asak", "Kematengan", "Busuk"]
-    for k in kategori:
-        pdf.cell(100, 10, txt=f"- {k}", border=1)
-        pdf.cell(50, 10, txt=f"{stats[k]} Tandan", border=1, ln=True)
-
-    pdf.ln(10)
-    pdf.set_font("Arial", "B", 12)
-    pdf.cell(0, 10, txt="C. REKOMENDASI", ln=True)
-    pdf.set_font("Arial", size=12)
-
-    if stats["Asak"] > 0:
-        pdf.cell(0, 10, txt="- SEGERA PANEN: Ditemukan buah matang.", ln=True)
-    if stats["Kematengan"] > 0:
-        pdf.cell(0, 10, txt="- PRIORITAS: Angkut buah Kematengan.", ln=True)
-    if stats["Busuk"] > 0:
-        pdf.cell(0, 10, txt="- SORTIR: Buang buah busuk.", ln=True)
-    if stats["Asak"] == 0 and stats["Kematengan"] == 0:
-        pdf.cell(0, 10, txt="- TUNDA: Belum ada yang siap panen.", ln=True)
-
-    return pdf.output(dest="S").encode("latin-1")
-
-
-# --- FUNGSI CALLBACK WebRTC (Logika Deteksi per Frame) ---
-def video_frame_callback(frame):
-    # 1. Konversi Frame WebRTC ka format Gambar (NumPy)
-    img = frame.to_ndarray(format="bgr24")
-
-    # 2. Deteksi YOLO (Conf 0.25 keur video mah cekap)
-    results = model(img, conf=0.25)
-
-    # 3. Gambar Kotak (Custom Warna 5 Kategori)
-    for box in results[0].boxes:
-        x1, y1, x2, y2 = map(int, box.xyxy[0])
-        cls_idx = int(box.cls[0])
-        conf = float(box.conf[0])
-        label_inggris = model.names[cls_idx]
-
-        label_tampil = label_inggris
-        color = (255, 255, 255)
-
-        if label_inggris == "Immature":
-            label_tampil = f"MENTAH ({conf*100:.0f}%)"
-            color = (0, 0, 255)  # Beureum
-        elif label_inggris == "PartiallyRipe":
-            label_tampil = f"MENGKAL ({conf*100:.0f}%)"
-            color = (0, 165, 255)  # Oranye
-        elif label_inggris == "FullyRipe":
-            label_tampil = f"ASAK ({conf*100:.0f}%)"
-            color = (0, 255, 0)  # Hejo
-        elif label_inggris == "OverRipe":
-            label_tampil = f"KEMATENGAN ({conf*100:.0f}%)"
-            color = (0, 69, 255)  # Oranye Poek
-        elif label_inggris == "Decayed":
-            label_tampil = f"BUSUK ({conf*100:.0f}%)"
-            color = (128, 128, 128)  # Abu
-
-        # Gambar Kotak & Label
-        cv2.rectangle(img, (x1, y1), (x2, y2), color, 3)
-        (w, h), _ = cv2.getTextSize(label_tampil, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-        cv2.rectangle(img, (x1, y1 - 25), (x1 + w, y1), color, -1)
-        cv2.putText(
-            img,
-            label_tampil,
-            (x1, y1 - 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 255, 255),
-            2,
-        )
-
-    # 4. Kembalikeun gambar nu tos dicoretan ka WebRTC
-    return av.VideoFrame.from_ndarray(img, format="bgr24")
-
-
-# --- SIDEBAR MENU ---
+# --- SIDEBAR ---
 st.sidebar.title("🎛️ Menu Aplikasi")
 pilihan_mode = st.sidebar.selectbox(
-    "Pilih Mode:", ["📂 Mode Upload Poto", "🎥 Mode Live Kamera (HP/Laptop)"]
+    "Pilih Mode:", ["📂 Mode Upload Poto", "📡 Mode IP Webcam / CCTV"]
 )
-
-st.sidebar.markdown("---")
-st.sidebar.info("Aplikasi Deteksi Sawit v3.0 (WebRTC Support)")
+st.sidebar.info("Sawit AI - Dataset Baru v1.0")
 
 # =========================================
-# MODE 1: UPLOAD POTO (PERBAIKAN WARNA & DETEKSI)
+# MODE 1: UPLOAD POTO
 # =========================================
 if pilihan_mode == "📂 Mode Upload Poto":
-    st.title("📂 Deteksi Sawit (Upload)")
-    st.write("Mode ieu kanggo nganalisis poto tina galeri.")
-
+    st.title("📂 Upload & Deteksi")
     uploaded_files = st.file_uploader(
-        "Pilih Gambar", type=["jpg", "png", "jpeg"], accept_multiple_files=True
+        "Pilih Gambar", type=["jpg", "png", "jpeg", "webp"], accept_multiple_files=True
     )
 
     if uploaded_files:
-        st.success(f"✅ {len(uploaded_files)} gambar dipilih.")
-        global_stats = {
-            "Mentah": 0,
-            "Mengkal": 0,
-            "Asak": 0,
-            "Kematengan": 0,
-            "Busuk": 0,
-        }
+        if st.button("🚀 Mulai Proses Analisis"):
+            # Reset Statistik (Tanpa Busuk)
+            st.session_state["stats"] = {
+                "Mentah": 0,
+                "Mengkal": 0,
+                "Matang": 0,
+                "Kematengan": 0,
+            }
+            st.session_state["processed"] = False
 
-        my_bar = st.progress(0)
+            prog_bar = st.progress(0)
 
-        for i, uploaded_file in enumerate(uploaded_files):
-            persen = int(((i + 1) / len(uploaded_files)) * 100)
-            my_bar.progress(persen, text=f"Proses gambar {i+1}...")
+            for i, up_file in enumerate(uploaded_files):
+                prog_bar.progress(
+                    (i + 1) / len(uploaded_files), text=f"Memproses {up_file.name}..."
+                )
 
-            image = Image.open(uploaded_file).convert("RGB")
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as temp_file:
-                image.save(temp_file.name)
-                temp_path = temp_file.name
+                # 1. Simpan Temp
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as temp:
+                    temp.write(up_file.read())
+                    temp_path = temp.name
 
-            # --- PERBAIKAN: CONFIDENCE JADI 0.15 ---
-            results = model.predict(source=temp_path, conf=0.15, imgsz=640)
-            result = results[0]
+                # 2. Baca Gambar
+                frame = cv2.imread(temp_path)
 
-            for box in result.boxes:
-                cls_idx = int(box.cls.cpu().numpy())
-                lbl = model.names[cls_idx]
-                if lbl == "Immature":
-                    global_stats["Mentah"] += 1
-                elif lbl == "PartiallyRipe":
-                    global_stats["Mengkal"] += 1
-                elif lbl == "FullyRipe":
-                    global_stats["Asak"] += 1
-                elif lbl == "OverRipe":
-                    global_stats["Kematengan"] += 1
-                elif lbl == "Decayed":
-                    global_stats["Busuk"] += 1
+                # --- JURUS CLAHE (Biar Terang di Tumpukan) ---
+                lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+                l, a, b = cv2.split(lab)
+                clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                cl = clahe.apply(l)
+                limg = cv2.merge((cl, a, b))
+                frame_enhanced = cv2.cvtColor(limg, cv2.COLOR_LAB2BGR)
 
-            with st.expander(f"Hasil Gambar {i+1}"):
-                c1, c2 = st.columns(2)
-                c1.image(image, caption="Asli", use_container_width=True)
+                # --- DETEKSI AI (Pake TTA + Augmentasi) ---
+                # Pake frame_enhanced biar lebih jelas
+                # conf=0.25 (Standar), iou=0.5 (Standar Tumpukan)
+                results = model(
+                    frame_enhanced, **detection_params_upload, verbose=False
+                )
 
-                # --- PERBAIKAN: WARNA BGR -> RGB ---
-                res_plotted = result.plot()[:, :, ::-1]
-                c2.image(res_plotted, caption="Deteksi", use_container_width=True)
+                # 3. HITUNG STATISTIK (MAPPING LABEL BARU)
+                for box in results[0].boxes:
+                    cls_idx = int(box.cls[0])
+                    label_inggris = model.names[
+                        cls_idx
+                    ]  # unripe, underripe, ripe, overripe
 
-            os.remove(temp_path)
+                    if label_inggris == "unripe":
+                        st.session_state["stats"]["Mentah"] += 1
+                    elif label_inggris == "underripe":
+                        st.session_state["stats"]["Mengkal"] += 1
+                    elif label_inggris == "ripe":
+                        st.session_state["stats"]["Matang"] += 1
+                    elif label_inggris == "overripe":
+                        st.session_state["stats"]["Kematengan"] += 1
+                    # Gak ada else Decayed lagi
+
+                # 4. GAMBAR HASIL (Di Frame Asli biar warnanya natural)
+                frame_hasil = draw_boxes(frame, results, model.names)
+                frame_rgb = cv2.cvtColor(frame_hasil, cv2.COLOR_BGR2RGB)
+
+                with st.expander(f"📸 Hasil: {up_file.name}", expanded=False):
+                    c1, c2 = st.columns(2)
+                    c1.image(up_file, caption="Asli", use_container_width=True)
+                    c2.image(
+                        frame_rgb,
+                        caption="Deteksi AI (TTA Active)",
+                        use_container_width=True,
+                    )
+
+                os.remove(temp_path)
+
+            prog_bar.empty()
+            st.session_state["processed"] = True
+
+            # Generate PDF
+            st.session_state["pdf_bytes"] = create_pdf(
+                st.session_state["stats"], len(uploaded_files)
+            )
+            st.success("✅ Selesai!")
+
+    # TAMPILKAN HASIL
+    if st.session_state["processed"]:
+        st.divider()
+        st.subheader("📊 Rangkuman Hasil")
+        k1, k2, k3, k4 = st.columns(4)  # Cuma 4 Kolom skrg
+        stats = st.session_state["stats"]
+
+        k1.metric("Mentah", stats["Mentah"])
+        k2.metric("Mengkal", stats["Mengkal"])
+        k3.metric("Matang", stats["Matang"])
+        k4.metric("Kematengan", stats["Kematengan"])
 
         st.divider()
-        k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("Mentah", global_stats["Mentah"])
-        k2.metric("Mengkal", global_stats["Mengkal"])
-        k3.metric("Asak", global_stats["Asak"])
-        k4.metric("Kematengan", global_stats["Kematengan"])
-        k5.metric("Busuk", global_stats["Busuk"])
-
-        pdf_data = create_pdf(global_stats, len(uploaded_files))
-        st.download_button(
-            "📥 Download Laporan PDF",
-            data=pdf_data,
-            file_name="Laporan_Sawit.pdf",
-            mime="application/pdf",
-        )
+        if st.session_state["pdf_bytes"]:
+            st.download_button(
+                label="📥 Download Laporan PDF",
+                data=st.session_state["pdf_bytes"],
+                file_name="Laporan_Sawit.pdf",
+                mime="application/pdf",
+            )
 
 # =========================================
-# MODE 2: LIVE KAMERA (WebRTC)
+# MODE 2: CCTV
 # =========================================
-elif pilihan_mode == "🎥 Mode Live Kamera (HP/Laptop)":
-    st.title("🎥 Live Camera (WebRTC)")
-    st.write(
-        """
-    Fitur ieu ngagunakeun téknologi WebRTC. 
-    - Upami di Laptop: Webcam Laptop hurung.
-    - Upami di HP: Kamera HP hurung (Kedah HTTPS).
-    """
-    )
+elif pilihan_mode == "📡 Mode IP Webcam / CCTV":
+    st.title("📡 Monitoring CCTV Sawit")
+    url = st.text_input("IP URL:", default_url)
 
-    # --- TRIK SUPADOS VIDEONA ALIT & DI TENGAH ---
-    col1, col2, col3 = st.columns([1, 2, 1])
+    if st.button("▶️ Mulai Stream"):
+        st_frame = st.empty()
+        cap = cv2.VideoCapture(url)
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                break
+            frame = cv2.resize(frame, (1020, 600))
 
-    with col2:
-        webrtc_streamer(
-            key="sawit-detector",
-            mode=WebRtcMode.SENDRECV,
-            video_frame_callback=video_frame_callback,
-            media_stream_constraints={"video": True, "audio": False},
-            async_processing=True,
-        )
+            # --- JURUS CLAHE (Biar Terang di Tumpukan) ---
+            lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+            l, a, b = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            cl = clahe.apply(l)
+            limg = cv2.merge((cl, a, b))
+            frame_enhanced = cv2.cvtColor(limg, cv2.COLOR_LAB2BGR)
+
+            # Deteksi
+            results = model(
+                frame_enhanced, **detection_params_cctv, verbose=False
+            )
+
+            # Gambar Interface
+            frame = draw_interface_and_count(
+                frame, results, model.names, roi_config, bad_labels_config
+            )
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            st_frame.image(frame_rgb, channels="RGB")
+        cap.release()
+        st.success("Stream berakhir.")
+        
